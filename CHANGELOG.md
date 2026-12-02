@@ -4,6 +4,8 @@ All notable changes to `ista-php` will be documented in this file.
 
 ## Unreleased
 
+## v0.2.0 - 2026-12-02
+
 ### Fixed
 
 - Login works against the current mijn.ista.nl again: the entry point is `/home/login`, every request carries browser navigation headers (the portal answers an empty HTTP 401 without them), the redirect chain to Keycloak is followed, form actions are entity-decoded and extracted independent of attribute order.
