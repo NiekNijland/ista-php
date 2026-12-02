@@ -8,6 +8,8 @@ use DateTimeImmutable;
 use NiekNijland\Ista\Data\ConsumptionAverageResult;
 use NiekNijland\Ista\Data\ConsumptionValuesResult;
 use NiekNijland\Ista\Data\MonthlyConsumptionResult;
+use NiekNijland\Ista\Data\Profile;
+use NiekNijland\Ista\Data\Settings;
 use NiekNijland\Ista\Data\UserValuesResult;
 use NiekNijland\Ista\Exception\IstaException;
 use NiekNijland\Ista\IstaInterface;
@@ -30,7 +32,36 @@ class FakeIsta implements IstaInterface
     /** @var ConsumptionValuesResult[] */
     private array $consumptionValuesResults = [];
 
+    /** @var Profile[] */
+    private array $profiles = [];
+
+    /** @var Settings[] */
+    private array $settings = [];
+
     private ?IstaException $exception = null;
+
+    /**
+     * @var array{
+     *     requests: int,
+     *     successes: int,
+     *     failures: int,
+     *     content_failures: int,
+     *     retries: int,
+     *     session_resets: int,
+     *     last_request_at: ?float,
+     *     total_sleep_ms: float,
+     * }
+     */
+    private array $stats = [
+        'requests' => 0,
+        'successes' => 0,
+        'failures' => 0,
+        'content_failures' => 0,
+        'retries' => 0,
+        'session_resets' => 0,
+        'last_request_at' => null,
+        'total_sleep_ms' => 0.0,
+    ];
 
     public function seedUserValuesResult(UserValuesResult $result): self
     {
@@ -60,11 +91,72 @@ class FakeIsta implements IstaInterface
         return $this;
     }
 
+    public function seedProfile(Profile $profile): self
+    {
+        $this->profiles[] = $profile;
+
+        return $this;
+    }
+
+    public function seedSettings(Settings $settings): self
+    {
+        $this->settings[] = $settings;
+
+        return $this;
+    }
+
     public function shouldThrow(IstaException $exception): self
     {
         $this->exception = $exception;
 
         return $this;
+    }
+
+    /**
+     * @param  array{
+     *     requests?: int,
+     *     successes?: int,
+     *     failures?: int,
+     *     content_failures?: int,
+     *     retries?: int,
+     *     session_resets?: int,
+     *     last_request_at?: ?float,
+     *     total_sleep_ms?: float,
+     * }  $stats
+     */
+    public function seedStats(array $stats): self
+    {
+        $this->stats = array_replace($this->stats, $stats);
+
+        return $this;
+    }
+
+    public function getStats(): array
+    {
+        $this->recordedCalls[] = new RecordedCall('getStats', []);
+
+        return $this->stats;
+    }
+
+    public function resetStats(): void
+    {
+        $this->recordedCalls[] = new RecordedCall('resetStats', []);
+        $this->stats = [
+            'requests' => 0,
+            'successes' => 0,
+            'failures' => 0,
+            'content_failures' => 0,
+            'retries' => 0,
+            'session_resets' => 0,
+            'last_request_at' => null,
+            'total_sleep_ms' => 0.0,
+        ];
+    }
+
+    public function resetSession(): void
+    {
+        $this->recordedCalls[] = new RecordedCall('resetSession', []);
+        $this->stats['session_resets']++;
     }
 
     public function getUserValues(): UserValuesResult
@@ -82,9 +174,9 @@ class FakeIsta implements IstaInterface
         return array_shift($this->userValuesResults);
     }
 
-    public function getConsumptionAverages(string $cuid, DateTimeImmutable $start, DateTimeImmutable $end): ConsumptionAverageResult
+    public function getConsumptionAverages(string $cuid, DateTimeImmutable $start, DateTimeImmutable $end, string $language = 'nl'): ConsumptionAverageResult
     {
-        $this->recordedCalls[] = new RecordedCall('getConsumptionAverages', [$cuid, $start, $end]);
+        $this->recordedCalls[] = new RecordedCall('getConsumptionAverages', [$cuid, $start, $end, $language]);
 
         if ($this->exception instanceof IstaException) {
             throw $this->exception;
@@ -125,6 +217,45 @@ class FakeIsta implements IstaInterface
         }
 
         return array_shift($this->consumptionValuesResults);
+    }
+
+    public function getProfile(): Profile
+    {
+        $this->recordedCalls[] = new RecordedCall('getProfile', []);
+
+        if ($this->exception instanceof IstaException) {
+            throw $this->exception;
+        }
+
+        if ($this->profiles === []) {
+            throw new IstaException('No Profile seeded in FakeIsta');
+        }
+
+        return array_shift($this->profiles);
+    }
+
+    public function getSettings(): Settings
+    {
+        $this->recordedCalls[] = new RecordedCall('getSettings', []);
+
+        if ($this->exception instanceof IstaException) {
+            throw $this->exception;
+        }
+
+        if ($this->settings === []) {
+            throw new IstaException('No Settings seeded in FakeIsta');
+        }
+
+        return array_shift($this->settings);
+    }
+
+    public function refreshSession(): void
+    {
+        $this->recordedCalls[] = new RecordedCall('refreshSession', []);
+
+        if ($this->exception instanceof IstaException) {
+            throw $this->exception;
+        }
     }
 
     /**

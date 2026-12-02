@@ -10,6 +10,8 @@ use NiekNijland\Ista\Testing\ConsumptionAverageResultFactory;
 use NiekNijland\Ista\Testing\ConsumptionValuesResultFactory;
 use NiekNijland\Ista\Testing\FakeIsta;
 use NiekNijland\Ista\Testing\MonthlyConsumptionResultFactory;
+use NiekNijland\Ista\Testing\ProfileFactory;
+use NiekNijland\Ista\Testing\SettingsFactory;
 use NiekNijland\Ista\Testing\UserValuesResultFactory;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
@@ -217,5 +219,87 @@ class FakeIstaTest extends TestCase
         $this->assertSame(2025, $calls[0]->arguments[1]);
         $this->assertSame('2025-01-01T00:00:00', $calls[0]->arguments[2]);
         $this->assertSame('2025-12-31T00:00:00', $calls[0]->arguments[3]);
+    }
+
+    public function test_seeded_profile_and_settings_are_returned_once(): void
+    {
+        $fake = new FakeIsta;
+        $fake->seedProfile(ProfileFactory::make(givenName: 'Piet'))->seedSettings(SettingsFactory::make(culture: 'en-US'));
+
+        $this->assertSame('Piet', $fake->getProfile()->givenName);
+        $this->assertSame('en-US', $fake->getSettings()->culture);
+        $fake->assertCalledTimes('getProfile', 1);
+        $fake->assertCalledTimes('getSettings', 1);
+    }
+
+    public function test_unseeded_profile_and_settings_throw(): void
+    {
+        $fake = new FakeIsta;
+
+        try {
+            $fake->getProfile();
+            $this->fail('Expected an IstaException');
+        } catch (IstaException $e) {
+            $this->assertStringContainsString('No Profile seeded', $e->getMessage());
+        }
+
+        $this->expectExceptionMessage('No Settings seeded');
+        $fake->getSettings();
+    }
+
+    public function test_should_throw_applies_to_profile_settings_and_refresh(): void
+    {
+        $fake = new FakeIsta;
+        $fake->shouldThrow(new IstaException('boom'));
+
+        foreach ([static fn (): mixed => $fake->getProfile(), static fn (): mixed => $fake->getSettings(), static function () use ($fake): void {
+            $fake->refreshSession();
+        }] as $call) {
+            try {
+                $call();
+                $this->fail('Expected an IstaException');
+            } catch (IstaException $e) {
+                $this->assertSame('boom', $e->getMessage());
+            }
+        }
+    }
+
+    public function test_refresh_session_is_recorded(): void
+    {
+        $fake = new FakeIsta;
+        $fake->refreshSession();
+
+        $fake->assertCalled('refreshSession');
+        $this->assertCount(1, $fake->getRecordedCalls());
+    }
+
+    public function test_stats_can_be_seeded_read_and_reset(): void
+    {
+        $fake = new FakeIsta;
+        $fake->seedStats(['requests' => 5, 'retries' => 2, 'last_request_at' => 12.5]);
+
+        $stats = $fake->getStats();
+        $this->assertSame(5, $stats['requests']);
+        $this->assertSame(2, $stats['retries']);
+        $this->assertSame(12.5, $stats['last_request_at']);
+        $this->assertSame(0, $stats['successes']);
+
+        $fake->resetSession();
+        $this->assertSame(1, $fake->getStats()['session_resets']);
+
+        $fake->resetStats();
+        $this->assertSame(0, $fake->getStats()['requests']);
+        $this->assertNull($fake->getStats()['last_request_at']);
+        $fake->assertCalled('resetStats');
+        $fake->assertCalled('resetSession');
+    }
+
+    public function test_recorded_call_for_averages_includes_the_language(): void
+    {
+        $fake = new FakeIsta;
+        $fake->seedConsumptionAverageResult(ConsumptionAverageResultFactory::make());
+        $fake->getConsumptionAverages('CUST-12345', new DateTimeImmutable('2026-01-01'), new DateTimeImmutable('2026-12-31'), 'en');
+
+        $this->assertSame('en', $fake->getRecordedCalls()[0]->arguments[3]);
     }
 }

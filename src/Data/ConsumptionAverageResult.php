@@ -62,4 +62,18 @@ readonly class ConsumptionAverageResult
 
         return (int) $entry['NormalizedValue'];
     }
+
+    /**
+     * Normalized building average for one billing service (see ConsumptionPeriod::$billingServices), if present.
+     */
+    public function getNormalizedValueForService(int $billingServiceId): ?float
+    {
+        foreach ($this->averages as $entry) {
+            if ((int) ($entry['BillingServiceId'] ?? 0) === $billingServiceId && isset($entry['NormalizedValue'])) {
+                return (float) $entry['NormalizedValue'];
+            }
+        }
+
+        return null;
+    }
 }

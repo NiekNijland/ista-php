@@ -1,5 +1,6 @@
 {
     "DisplayName": "John Doe",
+    "UserKey": "00000000-0000-0000-0000-000000000000",
     "Cus": [
         {
             "Cuid": "CUST-12345",

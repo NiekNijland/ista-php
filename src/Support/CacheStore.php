@@ -60,4 +60,17 @@ class CacheStore
             // Silently ignore cache write failures.
         }
     }
+
+    public function forget(string $key): void
+    {
+        if (! $this->cache instanceof CacheInterface) {
+            return;
+        }
+
+        try {
+            $this->cache->delete($key);
+        } catch (InvalidArgumentException) {
+            // Silently ignore cache delete failures.
+        }
+    }
 }

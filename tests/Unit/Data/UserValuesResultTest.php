@@ -20,6 +20,7 @@ class UserValuesResultTest extends TestCase
         $result = UserValuesResult::fromArray($data);
 
         $this->assertSame('John Doe', $result->displayName);
+        $this->assertSame('00000000-0000-0000-0000-000000000000', $result->userKey);
         $this->assertCount(1, $result->customers);
         $this->assertInstanceOf(Customer::class, $result->customers[0]);
         $this->assertSame('CUST-12345', $result->customers[0]->cuid);

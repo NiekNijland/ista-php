@@ -14,7 +14,8 @@ use NiekNijland\Ista\Data\MonthlyConsumption;
 use NiekNijland\Ista\Data\MonthlyConsumptionResult;
 use NiekNijland\Ista\Data\ServiceComparison;
 use NiekNijland\Ista\Data\UserValuesResult;
-use NiekNijland\Ista\Exception\IstaException;
+use NiekNijland\Ista\Exception\AuthenticationException;
+use NiekNijland\Ista\Exception\NotReadyException;
 use NiekNijland\Ista\Ista;
 use NiekNijland\Ista\Tests\ArrayCache;
 use PHPUnit\Framework\TestCase;
@@ -38,7 +39,7 @@ class IntegrationTest extends TestCase
             $this->markTestSkipped('ISTA_USERNAME and ISTA_PASSWORD environment variables are required.');
         }
 
-        return new Ista($username, $password, cache: $cache);
+        return new Ista($username, $password, cache: $cache, maxRetries: 2, requestDelayMilliseconds: 250, monthlyMaxAttempts: 20);
     }
 
     private function fetchFirstCustomer(Ista $ista): Customer
@@ -253,10 +254,43 @@ class IntegrationTest extends TestCase
 
     public function test_invalid_credentials_throw_ista_exception(): void
     {
-        $this->expectException(IstaException::class);
+        $this->expectException(AuthenticationException::class);
 
         $ista = new Ista('invalid@example.com', 'wrong-password');
         $ista->getUserValues();
+    }
+
+    public function test_cached_session_is_reused_by_a_new_client(): void
+    {
+        $cache = new ArrayCache;
+        $first = $this->createClient($cache);
+        $first->getUserValues();
+        $cache->delete('ista:user-values');
+
+        $second = $this->createClient($cache);
+        $second->getUserValues();
+
+        $this->assertSame(0, $second->getStats()['session_resets'], 'The second client should restore the cached session instead of logging in.');
+    }
+
+    public function test_refresh_session_succeeds(): void
+    {
+        $ista = $this->createClient();
+        $ista->refreshSession();
+
+        $this->assertSame(0, $ista->getStats()['failures']);
+    }
+
+    public function test_profile_and_settings_can_be_read(): void
+    {
+        $ista = $this->createClient();
+
+        $profile = $ista->getProfile();
+        $settings = $ista->getSettings();
+
+        $this->assertNotEmpty($profile->username);
+        $this->assertNotEmpty($settings->culture);
+        $this->assertNotEmpty($settings->availableCultures);
     }
 
     // ---------------------------------------------------------------
@@ -268,7 +302,11 @@ class IntegrationTest extends TestCase
         $ista = $this->createClient();
         $customer = $this->fetchFirstCustomer($ista);
 
-        $result = $ista->getMonthlyConsumption($customer->cuid);
+        try {
+            $result = $ista->getMonthlyConsumption($customer->cuid);
+        } catch (NotReadyException) {
+            $this->markTestSkipped('The server is still preparing the monthly data (HTTP 425).');
+        }
 
         $this->assertInstanceOf(MonthlyConsumptionResult::class, $result);
         $this->assertSame($customer->cuid, $result->cuid);
