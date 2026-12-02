@@ -12,6 +12,7 @@ readonly class UserValuesResult
     public function __construct(
         public array $customers,
         public string $displayName = '',
+        public string $userKey = '',
     ) {}
 
     /**
@@ -28,16 +29,18 @@ readonly class UserValuesResult
                 $customers,
             ),
             displayName: (string) ($data['DisplayName'] ?? ''),
+            userKey: (string) ($data['UserKey'] ?? ''),
         );
     }
 
     /**
-     * @return array{DisplayName: string, Cus: list<array<string, mixed>>}
+     * @return array{DisplayName: string, UserKey: string, Cus: list<array<string, mixed>>}
      */
     public function toArray(): array
     {
         return [
             'DisplayName' => $this->displayName,
+            'UserKey' => $this->userKey,
             'Cus' => array_values(array_map(
                 static fn (Customer $customer): array => $customer->toArray(),
                 $this->customers,

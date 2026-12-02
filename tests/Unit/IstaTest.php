@@ -19,6 +19,7 @@ use NiekNijland\Ista\Data\UserValuesResult;
 use NiekNijland\Ista\Exception\IstaException;
 use NiekNijland\Ista\Ista;
 use NiekNijland\Ista\Tests\ArrayCache;
+use NiekNijland\Ista\Tests\LoginResponses;
 use PHPUnit\Framework\TestCase;
 
 class IstaTest extends TestCase
@@ -33,11 +34,7 @@ class IstaTest extends TestCase
      */
     private function authResponses(): array
     {
-        return [
-            new Response(200, [], $this->fixture('keycloak-login-form.html')),
-            new Response(200, [], $this->fixture('oidc-callback.html')),
-            new Response(200, [], $this->fixture('login-response.html')),
-        ];
+        return LoginResponses::successful();
     }
 
     /**
@@ -50,7 +47,7 @@ class IstaTest extends TestCase
         $httpClient = new Client(['handler' => $handlerStack]);
 
         return new Ista(
-            username: 'test@example.com',
+            username: 'jan@example.invalid',
             password: 'password123',
             httpClient: $httpClient,
             cache: $cache,
@@ -95,15 +92,16 @@ class IstaTest extends TestCase
         $this->assertInstanceOf(ConsumptionAverageResult::class, $result);
         $this->assertSame(915, $result->getNormalizedValue());
 
-        // Verify the API request payload (3 auth + 1 API = 4 total)
-        $this->assertCount(4, $history);
-        $apiRequest = $history[3]['request'];
+        // Verify the API request payload (4 login requests + 1 API call)
+        $this->assertCount(5, $history);
+        $apiRequest = $history[4]['request'];
         $body = json_decode((string) $apiRequest->getBody(), true);
 
-        $this->assertArrayHasKey('JWT', $body);
+        $this->assertSame('nl', $body['LANG']);
         $this->assertSame('CUST-12345', $body['Cuid']);
         $this->assertSame('2024-01-01', $body['PAR']['start']);
         $this->assertSame('2024-12-31', $body['PAR']['end']);
+        $this->assertSame('CUST-12345', $body['PAR']['cuid']);
     }
 
     public function test_http_error_throws_ista_exception(): void
@@ -119,7 +117,7 @@ class IstaTest extends TestCase
         $ista = $this->createClient($mock);
 
         $this->expectException(IstaException::class);
-        $this->expectExceptionMessage('API request failed');
+        $this->expectExceptionMessage('Ista UserValues request failed');
 
         $ista->getUserValues();
     }
@@ -197,8 +195,8 @@ class IstaTest extends TestCase
             end: new DateTimeImmutable('2024-12-31'),
         );
 
-        // 3 auth calls + 2 API calls = 5 total
-        $this->assertCount(5, $history);
+        // 4 login requests + 2 API calls
+        $this->assertCount(6, $history);
     }
 
     public function test_get_monthly_consumption_returns_correct_dtos(): void
@@ -232,11 +230,10 @@ class IstaTest extends TestCase
         $ista = $this->createClient($mock, history: $history);
         $ista->getMonthlyConsumption('CUST-12345');
 
-        $this->assertCount(4, $history);
-        $apiRequest = $history[3]['request'];
+        $this->assertCount(5, $history);
+        $apiRequest = $history[4]['request'];
         $body = json_decode((string) $apiRequest->getBody(), true);
 
-        $this->assertArrayHasKey('JWT', $body);
         $this->assertSame('CUST-12345', $body['Cuid']);
     }
 
@@ -287,11 +284,10 @@ class IstaTest extends TestCase
         $ista = $this->createClient($mock, history: $history);
         $ista->getConsumptionValues('CUST-12345', 2025, '2025-01-01T00:00:00', '2025-12-31T00:00:00');
 
-        $this->assertCount(4, $history);
-        $apiRequest = $history[3]['request'];
+        $this->assertCount(5, $history);
+        $apiRequest = $history[4]['request'];
         $body = json_decode((string) $apiRequest->getBody(), true);
 
-        $this->assertArrayHasKey('JWT', $body);
         $this->assertSame('CUST-12345', $body['Cuid']);
         $this->assertSame(2025, $body['Billingperiod']['y']);
         $this->assertSame('2025-01-01T00:00:00', $body['Billingperiod']['s']);

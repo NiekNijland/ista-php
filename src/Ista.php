@@ -4,46 +4,76 @@ declare(strict_types=1);
 
 namespace NiekNijland\Ista;
 
+use Closure;
 use DateTimeImmutable;
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
-use GuzzleHttp\Exception\GuzzleException;
 use JsonException;
 use NiekNijland\Ista\Data\ConsumptionAverageResult;
 use NiekNijland\Ista\Data\ConsumptionValuesResult;
 use NiekNijland\Ista\Data\MonthlyConsumptionResult;
+use NiekNijland\Ista\Data\Profile;
+use NiekNijland\Ista\Data\Settings;
 use NiekNijland\Ista\Data\UserValuesResult;
+use NiekNijland\Ista\Exception\AuthenticationException;
+use NiekNijland\Ista\Exception\ConfigurationException;
+use NiekNijland\Ista\Exception\HttpException;
 use NiekNijland\Ista\Exception\IstaException;
+use NiekNijland\Ista\Exception\NotReadyException;
+use NiekNijland\Ista\Exception\TransportException;
+use NiekNijland\Ista\Support\AuthenticationStep;
 use NiekNijland\Ista\Support\Authenticator;
 use NiekNijland\Ista\Support\CacheStore;
-use NiekNijland\Ista\Support\JwtToken;
+use NiekNijland\Ista\Support\ClockInterface;
+use NiekNijland\Ista\Support\HttpTransport;
+use NiekNijland\Ista\Support\PortalPages;
+use NiekNijland\Ista\Support\Session;
+use NiekNijland\Ista\Support\TransportRequest;
 use Psr\SimpleCache\CacheInterface;
 use SensitiveParameter;
 
 class Ista implements IstaInterface
 {
-    private const string USER_VALUES_URL = 'https://mijn.ista.nl/api/Values/UserValues';
+    private const string BASE_URL = 'https://mijn.ista.nl';
 
-    private const string CONSUMPTION_AVERAGES_URL = 'https://mijn.ista.nl/api/Values/ConsumptionAverages';
+    private const string USER_VALUES_URL = self::BASE_URL.'/api/Values/UserValues';
 
-    private const string CONSUMPTION_VALUES_URL = 'https://mijn.ista.nl/api/Values/ConsumptionValues';
+    private const string CONSUMPTION_AVERAGES_URL = self::BASE_URL.'/api/Values/ConsumptionAverages';
 
-    private const string MONTH_VALUES_URL = 'https://mijn.ista.nl/api/Consumption/MonthValues';
+    private const string CONSUMPTION_VALUES_URL = self::BASE_URL.'/api/Values/ConsumptionValues';
 
-    private const string JWT_REFRESH_URL = 'https://mijn.ista.nl/api/Authorization/JWTRefresh';
+    private const string MONTH_VALUES_URL = self::BASE_URL.'/api/Consumption/MonthValues';
 
-    private const int MONTH_VALUES_MAX_ATTEMPTS = 10;
+    private const string REFRESH_URL = self::BASE_URL.'/api/Authorization/RefreshToken';
 
-    private const int MONTH_VALUES_RETRY_DELAY_SECONDS = 2;
+    private const string PROFILE_URL = self::BASE_URL.'/profile';
+
+    private const string SETTINGS_URL = self::BASE_URL.'/Settings';
+
+    private const int REFRESH_INTERVAL_SECONDS = 600;
+
+    private const int MONTH_VALUES_INITIAL_DELAY_MILLISECONDS = 2000;
+
+    private const int MONTH_VALUES_MAX_DELAY_MILLISECONDS = 15000;
 
     private readonly Authenticator $authenticator;
 
     private readonly CacheStore $cacheStore;
 
-    private readonly ClientInterface $httpClient;
+    private readonly HttpTransport $transport;
 
-    private ?JwtToken $token = null;
+    private ?Session $session = null;
 
+    private bool $sessionFromCache = false;
+
+    private float $lastRefreshAt = 0.0;
+
+    /**
+     * @param  array<string, string>  $defaultHeaders  Merged over the browser headers sent on every request.
+     * @param  int  $monthlyMaxAttempts  How often getMonthlyConsumption() polls while the server is still preparing the data.
+     *
+     * @throws ConfigurationException
+     */
     public function __construct(
         private readonly string $username,
         #[SensitiveParameter]
@@ -51,15 +81,99 @@ class Ista implements IstaInterface
         ?ClientInterface $httpClient = null,
         ?CacheInterface $cache = null,
         int $cacheTtl = 3600,
+        float $requestTimeoutSeconds = 10.0,
+        int $maxRetries = 0,
+        int $retryDelayMilliseconds = 200,
+        array $defaultHeaders = [],
+        ?ClockInterface $clock = null,
+        int $requestDelayMilliseconds = 0,
+        int $requestDelayJitterMilliseconds = 0,
+        int $maxRequestsPerWindow = 0,
+        ?string $proxyUrl = null,
+        private readonly int $monthlyMaxAttempts = 10,
     ) {
-        $this->httpClient = $httpClient ?? new Client;
+        if ($requestTimeoutSeconds <= 0) {
+            throw new ConfigurationException('requestTimeoutSeconds must be greater than 0');
+        }
+
+        if ($maxRetries < 0) {
+            throw new ConfigurationException('maxRetries must be 0 or greater');
+        }
+
+        if ($retryDelayMilliseconds < 0) {
+            throw new ConfigurationException('retryDelayMilliseconds must be 0 or greater');
+        }
+
+        if ($requestDelayMilliseconds < 0) {
+            throw new ConfigurationException('requestDelayMilliseconds must be 0 or greater');
+        }
+
+        if ($requestDelayJitterMilliseconds < 0) {
+            throw new ConfigurationException('requestDelayJitterMilliseconds must be 0 or greater');
+        }
+
+        if ($maxRequestsPerWindow < 0) {
+            throw new ConfigurationException('maxRequestsPerWindow must be 0 or greater');
+        }
+
+        if ($monthlyMaxAttempts < 1) {
+            throw new ConfigurationException('monthlyMaxAttempts must be 1 or greater');
+        }
+
+        if ($proxyUrl !== null) {
+            $parts = parse_url($proxyUrl);
+
+            if ($parts === false || ! isset($parts['scheme'], $parts['host'])) {
+                throw new ConfigurationException('proxyUrl must be a valid URL with a scheme and host');
+            }
+        }
+
         $this->cacheStore = new CacheStore($cache, $cacheTtl);
+        $this->transport = new HttpTransport(
+            httpClient: $httpClient ?? new Client,
+            maxRetries: $maxRetries,
+            retryDelayMilliseconds: $retryDelayMilliseconds,
+            defaultHeaders: $defaultHeaders,
+            clock: $clock,
+            requestDelayMilliseconds: $requestDelayMilliseconds,
+            requestDelayJitterMilliseconds: $requestDelayJitterMilliseconds,
+            maxRequestsPerWindow: $maxRequestsPerWindow,
+            proxyUrl: $proxyUrl,
+            timeoutSeconds: $requestTimeoutSeconds,
+        );
         $this->authenticator = new Authenticator(
-            $this->httpClient,
+            $this->transport,
             $this->cacheStore,
             $this->username,
             $this->password,
         );
+    }
+
+    public function getStats(): array
+    {
+        return $this->transport->getStats();
+    }
+
+    public function resetStats(): void
+    {
+        $this->transport->resetStats();
+    }
+
+    public function resetSession(): void
+    {
+        $this->transport->resetSession();
+        $this->session = null;
+        $this->sessionFromCache = false;
+        $this->authenticator->forgetCachedSession();
+    }
+
+    public function refreshSession(): void
+    {
+        $session = $this->session();
+
+        $this->transport->send(TransportRequest::apiGet(self::REFRESH_URL, 'RefreshToken'));
+        $this->lastRefreshAt = $this->transport->now();
+        $this->authenticator->rememberSession($session);
     }
 
     public function getUserValues(): UserValuesResult
@@ -73,11 +187,15 @@ class Ista implements IstaInterface
             return $cached;
         }
 
-        $token = $this->getToken();
+        $body = $this->withSession(function (Session $session): array {
+            $body = $this->postJson($session, 'UserValues', self::USER_VALUES_URL, []);
 
-        $body = $this->postJson(self::USER_VALUES_URL, [
-            'JWT' => $token->toString(),
-        ]);
+            if (($body['Cus'] ?? []) === [] && $this->sessionFromCache) {
+                throw new HttpException('Ista UserValues request returned no customers for a cached session.', 401, 'UserValues');
+            }
+
+            return $body;
+        });
 
         $result = UserValuesResult::fromArray($body);
 
@@ -86,7 +204,7 @@ class Ista implements IstaInterface
         return $result;
     }
 
-    public function getConsumptionAverages(string $cuid, DateTimeImmutable $start, DateTimeImmutable $end): ConsumptionAverageResult
+    public function getConsumptionAverages(string $cuid, DateTimeImmutable $start, DateTimeImmutable $end, string $language = 'nl'): ConsumptionAverageResult
     {
         $cacheKey = 'ista:consumption-averages:'.$cuid.':'.$start->format('Y-m-d').':'.$end->format('Y-m-d');
 
@@ -99,16 +217,15 @@ class Ista implements IstaInterface
             return $cached;
         }
 
-        $token = $this->getToken();
-
-        $body = $this->postJson(self::CONSUMPTION_AVERAGES_URL, [
-            'JWT' => $token->toString(),
+        $body = $this->withSession(fn (Session $session): array => $this->postJson($session, 'ConsumptionAverages', self::CONSUMPTION_AVERAGES_URL, [
+            'LANG' => $language,
             'Cuid' => $cuid,
             'PAR' => [
                 'start' => $start->format('Y-m-d'),
                 'end' => $end->format('Y-m-d'),
+                'cuid' => $cuid,
             ],
-        ]);
+        ]));
 
         $result = ConsumptionAverageResult::fromArray($body);
 
@@ -130,30 +247,11 @@ class Ista implements IstaInterface
             return $cached;
         }
 
-        $token = $this->getToken();
+        $result = $this->pollMonthValues($cuid);
 
-        $body = $this->postJson(self::MONTH_VALUES_URL, [
-            'JWT' => $token->toString(),
-            'Cuid' => $cuid,
-        ]);
-
-        $result = MonthlyConsumptionResult::fromArray($body);
-
-        $attempts = 1;
-
-        while ($result->hasMonths < $result->showMonths && $attempts < self::MONTH_VALUES_MAX_ATTEMPTS) {
-            sleep(self::MONTH_VALUES_RETRY_DELAY_SECONDS);
-
-            $body = $this->postJson(self::MONTH_VALUES_URL, [
-                'JWT' => $token->toString(),
-                'Cuid' => $cuid,
-            ]);
-
-            $result = MonthlyConsumptionResult::fromArray($body);
-            $attempts++;
+        if ($result->hasMonths >= $result->showMonths) {
+            $this->cacheStore->store($cacheKey, $result->toArray());
         }
-
-        $this->cacheStore->store($cacheKey, $result->toArray());
 
         return $result;
     }
@@ -171,17 +269,14 @@ class Ista implements IstaInterface
             return $cached;
         }
 
-        $token = $this->getToken();
-
-        $body = $this->postJson(self::CONSUMPTION_VALUES_URL, [
-            'JWT' => $token->toString(),
+        $body = $this->withSession(fn (Session $session): array => $this->postJson($session, 'ConsumptionValues', self::CONSUMPTION_VALUES_URL, [
             'Cuid' => $cuid,
             'Billingperiod' => [
                 'y' => $year,
                 's' => $start,
                 'e' => $end,
             ],
-        ]);
+        ]));
 
         $result = ConsumptionValuesResult::fromArray($body);
 
@@ -190,79 +285,160 @@ class Ista implements IstaInterface
         return $result;
     }
 
-    private function getToken(): JwtToken
+    public function getProfile(): Profile
     {
-        if ($this->token instanceof JwtToken && ! $this->token->isExpired()) {
-            return $this->token;
-        }
-
-        if ($this->token instanceof JwtToken) {
-            $refreshed = $this->refreshToken($this->token);
-
-            if ($refreshed instanceof JwtToken) {
-                $this->token = $refreshed;
-
-                return $this->token;
-            }
-        }
-
-        $this->token = $this->authenticator->authenticate();
-
-        return $this->token;
+        return PortalPages::profile($this->withSession(fn (Session $session): string => $this->getPage('profile', self::PROFILE_URL)));
     }
 
-    private function refreshToken(JwtToken $expiredToken): ?JwtToken
+    public function getSettings(): Settings
     {
-        try {
-            $body = $this->postJson(self::JWT_REFRESH_URL, [
-                'JWT' => $expiredToken->toString(),
-            ]);
+        return PortalPages::settings($this->withSession(fn (Session $session): string => $this->getPage('settings', self::SETTINGS_URL)));
+    }
 
-            $jwt = $body['JWT'] ?? null;
+    /**
+     * MonthValues answers 425 while the server prepares the data and may then deliver it in growing partial
+     * responses (hs of sh months). Polls with the portal's own back-off (2 s doubling to 15 s, Retry-After wins)
+     * until the data is complete; a partial result is returned when the attempts run out, 425 only when nothing arrived.
+     */
+    private function pollMonthValues(string $cuid): MonthlyConsumptionResult
+    {
+        $delay = self::MONTH_VALUES_INITIAL_DELAY_MILLISECONDS;
+        $latest = null;
 
-            if (is_string($jwt) && $jwt !== '') {
-                $newToken = new JwtToken($jwt);
+        for ($attempt = 1; $attempt <= $this->monthlyMaxAttempts; $attempt++) {
+            $retryAfter = null;
 
-                if (! $newToken->isExpired()) {
-                    $this->cacheStore->store('ista:jwt', ['token' => $newToken->token]);
+            try {
+                $body = $this->withSession(fn (Session $session): array => $this->postJson($session, 'MonthValues', self::MONTH_VALUES_URL, ['Cuid' => $cuid]));
+                $latest = MonthlyConsumptionResult::fromArray($body);
 
-                    return $newToken;
+                if ($latest->hasMonths >= $latest->showMonths) {
+                    return $latest;
                 }
+            } catch (NotReadyException $e) {
+                if ($attempt === $this->monthlyMaxAttempts && ! $latest instanceof MonthlyConsumptionResult) {
+                    throw $e;
+                }
+
+                $retryAfter = $e->retryAfterSeconds;
             }
-        } catch (IstaException) {
-            // Refresh failed, caller will fall back to full authentication
+
+            if ($attempt < $this->monthlyMaxAttempts) {
+                $this->transport->sleepMilliseconds(max($delay, min(($retryAfter ?? 0) * 1000, self::MONTH_VALUES_MAX_DELAY_MILLISECONDS)));
+                $delay = min($delay * 2, self::MONTH_VALUES_MAX_DELAY_MILLISECONDS);
+            }
         }
 
-        return null;
+        if (! $latest instanceof MonthlyConsumptionResult) {
+            throw new NotReadyException('Ista MonthValues request did not deliver data within the allowed attempts.', 'MonthValues');
+        }
+
+        return $latest;
+    }
+
+    private function session(): Session
+    {
+        if ($this->session instanceof Session) {
+            return $this->session;
+        }
+
+        $restored = $this->authenticator->restoreCachedSession();
+
+        $this->sessionFromCache = $restored instanceof Session;
+        $this->session = $restored ?? $this->authenticator->login();
+        $this->lastRefreshAt = $this->session->createdAt;
+
+        return $this->session;
+    }
+
+    /**
+     * Runs an operation that needs the session. A 401 means the session is gone: log in again exactly once and run
+     * the operation once more (counted as a retry in the stats); a second 401 is an authentication failure, never a loop.
+     *
+     * @template T
+     *
+     * @param  Closure(Session): T  $operation
+     * @return T
+     */
+    private function withSession(Closure $operation): mixed
+    {
+        try {
+            return $operation($this->freshSession());
+        } catch (HttpException $e) {
+            if ($e->statusCode !== 401) {
+                throw $e;
+            }
+        }
+
+        $this->transport->recordRetry();
+        $this->session = null;
+        $this->sessionFromCache = false;
+        $this->authenticator->forgetCachedSession();
+        $this->session = $this->authenticator->login();
+        $this->lastRefreshAt = $this->session->createdAt;
+
+        try {
+            return $operation($this->session);
+        } catch (HttpException $e) {
+            if ($e->statusCode !== 401) {
+                throw $e;
+            }
+
+            throw new AuthenticationException(
+                sprintf('Ista authentication failed: the %s request was rejected with HTTP 401 right after a fresh login.', $e->step),
+                AuthenticationStep::Session,
+                401,
+                $e,
+            );
+        }
+    }
+
+    /**
+     * The portal refreshes its session every ten minutes; do the same before a call when the session got old.
+     */
+    private function freshSession(): Session
+    {
+        $session = $this->session();
+
+        if ($this->transport->now() - $this->lastRefreshAt >= self::REFRESH_INTERVAL_SECONDS) {
+            try {
+                $this->transport->send(TransportRequest::apiGet(self::REFRESH_URL, 'RefreshToken'));
+                $this->authenticator->rememberSession($session);
+            } catch (HttpException|TransportException) {
+                // The operation itself reports an expired session with a 401 and triggers the single re-login.
+            }
+
+            $this->lastRefreshAt = $this->transport->now();
+        }
+
+        return $session;
+    }
+
+    private function getPage(string $step, string $url): string
+    {
+        $response = $this->transport->send(TransportRequest::page($url, $step, self::BASE_URL.'/Home'));
+
+        if (parse_url($response->url, PHP_URL_HOST) !== 'mijn.ista.nl') {
+            throw new HttpException(sprintf('Ista %s request was sent to the login page: the session is not valid.', $step), 401, $step);
+        }
+
+        return $response->body;
     }
 
     /**
      * @param  array<string, mixed>  $payload
      * @return array<string, mixed>
      */
-    private function postJson(string $url, array $payload): array
+    private function postJson(Session $session, string $step, string $url, array $payload): array
     {
-        try {
-            $response = $this->httpClient->request('POST', $url, [
-                'headers' => [
-                    'authority' => 'mijn.ista.nl',
-                    'accept' => 'application/json, text/javascript, */*; q=0.01',
-                    'content-type' => 'application/json',
-                ],
-                'json' => $payload,
-            ]);
-        } catch (GuzzleException $e) {
-            throw new IstaException('API request failed: '.$e->getMessage(), 0, $e);
-        }
+        $response = $this->transport->send(TransportRequest::api($url, $step, $payload, $session->csrfToken));
 
-        if ($response->getStatusCode() === 204) {
+        if ($response->statusCode === 204 || trim($response->body) === '') {
             return [];
         }
 
-        $contents = $response->getBody()->getContents();
-
         try {
-            $data = json_decode($contents, true, 512, JSON_THROW_ON_ERROR);
+            $data = json_decode($response->body, true, 512, JSON_THROW_ON_ERROR);
         } catch (JsonException $e) {
             throw new IstaException('Failed to decode API response: '.$e->getMessage(), 0, $e);
         }
